@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AddonDetailView: View {
     @EnvironmentObject private var store: AddonStore
@@ -114,9 +115,40 @@ struct AddonDetailView: View {
 
 struct InstalledAddonsView: View {
     @EnvironmentObject private var store: AddonStore
+    @EnvironmentObject private var contentMods: HorizonContentModStore
+    @State private var showFileImporter = false
+    @State private var showImportSheet = false
+    @State private var stagedFile: URL?
+    @State private var importError: String?
 
     var body: some View {
         List {
+            if !contentMods.mods.isEmpty {
+                Section {
+                    ForEach(contentMods.mods) { mod in
+                        Toggle(isOn: Binding(
+                            get: { contentMods.mods.first(where: { $0.id == mod.id })?.enabled ?? false },
+                            set: { contentMods.setEnabled($0, for: mod.id) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(mod.title).font(.headline)
+                                Text(mod.id).font(.caption).foregroundStyle(.secondary).monospaced()
+                                Text(mod.filename).font(.caption2).foregroundStyle(.tertiary)
+                            }
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) { contentMods.remove(mod) } label: {
+                                Label("Remove", systemImage: "trash")
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Horizon Content Mods")
+                } footer: {
+                    Text("These .hmod mods are copied into Horizon's content-mod folder. Changes are applied the next time the game starts.")
+                }
+            }
+
             ForEach(AddonKind.allCases) { kind in
                 let items = store.installed.filter { $0.kind == kind }
                 if !items.isEmpty {
@@ -140,11 +172,95 @@ struct InstalledAddonsView: View {
             }
         }
         .overlay {
-            if store.installed.isEmpty {
+            if store.installed.isEmpty && contentMods.mods.isEmpty {
                 ContentUnavailable("No add-ons yet", symbol: "tray",
-                                   message: "Resource packs, shaders, data packs and mods you get show up here")
+                                   message: "Import a Horizon .hmod file or get resource packs, shaders and data packs.")
             }
         }
         .navigationTitle("Installed")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { showFileImporter = true } label: {
+                    Label("Import .hmod", systemImage: "square.and.arrow.down")
+                }
+            }
+        }
+        .fileImporter(isPresented: $showFileImporter,
+                      allowedContentTypes: [UTType(filenameExtension: "hmod") ?? .data],
+                      allowsMultipleSelection: false) { result in
+            do {
+                guard let url = try result.get().first else { return }
+                stagedFile = try contentMods.stageImport(from: url)
+                showImportSheet = true
+            } catch {
+                importError = error.localizedDescription
+            }
+        }
+        .sheet(isPresented: $showImportSheet, onDismiss: {
+            if let stagedFile { contentMods.discardStagedFile(stagedFile) }
+            stagedFile = nil
+        }) {
+            if let stagedFile {
+                ImportHorizonModSheet(stagedFile: stagedFile)
+                    .environmentObject(contentMods)
+            }
+        }
+        .alert("Couldn't import mod", isPresented: Binding(
+            get: { importError != nil },
+            set: { if !$0 { importError = nil } }
+        )) {
+            Button("OK", role: .cancel) { importError = nil }
+        } message: {
+            Text(importError ?? "Unknown error")
+        }
+    }
+}
+
+private struct ImportHorizonModSheet: View {
+    @EnvironmentObject private var store: HorizonContentModStore
+    @Environment(\.dismiss) private var dismiss
+    let stagedFile: URL
+    @State private var modID = ""
+    @State private var title = ""
+    @State private var errorMessage: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Mod details") {
+                    TextField("Mod ID from horizon-mod.toml", text: $modID)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    TextField("Display name", text: $title)
+                }
+                Section {
+                    Text("The ID must match the mod's id in horizon-mod.toml. Only Horizon .hmod content mods are supported here; Java .jar mods cannot run as Horizon content mods.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if let errorMessage {
+                    Section { Text(errorMessage).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("Import Horizon Mod")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Import") {
+                        do {
+                            try store.importStagedFile(stagedFile, id: modID, title: title)
+                            dismiss()
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                    .disabled(modID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                              title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
     }
 }
