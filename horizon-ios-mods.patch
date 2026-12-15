@@ -1,0 +1,438 @@
+diff --git a/docs/mods.md b/docs/mods.md
+index 48e0064..26e9021 100644
+--- a/docs/mods.md
++++ b/docs/mods.md
+@@ -2,6 +2,8 @@
+ 
+ The mod docs live in the modding book: [introduction](modding/src/introduction.md), [installing and using mods](modding/src/start/installing.md), [making a content mod](modding/src/how-to/content-mods.md) and [publishing](modding/src/how-to/publish.md).
+ 
++On iOS and iPadOS the launcher's Add-ons > Mods tab lists the `.hmod` mods in `Documents/horizon-mods` (Files app > Horizon > horizon-mods), imports one from the Files app, and turns each on or off through `horizon-mods.txt` (`mod.<id>:true`). Mods are off until turned on, and a change applies the next time Horizon starts. Modrinth's Java jars are not installed there: the game cannot run them.
++
+ On iOS and iPadOS, native mod code must be compiled into the signed app. The desktop launcher's game-rebuild workflow in the book does not run on the device. Java Fabric and NeoForge mods do not run unchanged in this mobile port.
+ 
+ Running Java mods unchanged needs a Java bridge, which is only ever a separate, optional download, never installed or enabled by default. The player decides whether to enable it. Promotion out of beta requires MSPT and memory benchmarks against the Java client with the same mods ([horizon-rust/horizon#13914](https://github.com/horizon-rust/horizon/issues/13914)).
+diff --git a/packaging/ios/Launcher/Model/AddonStore.swift b/packaging/ios/Launcher/Model/AddonStore.swift
+index 4db70b6..a62d0c4 100644
+--- a/packaging/ios/Launcher/Model/AddonStore.swift
++++ b/packaging/ios/Launcher/Model/AddonStore.swift
+@@ -83,6 +83,9 @@ final class AddonStore: ObservableObject {
+                       let file = version.primaryFile else {
+                     throw ModrinthError(message: "\(hit.title) has no file for Minecraft \(ModrinthClient.gameVersion).")
+                 }
++                if kind == .mod, !file.filename.lowercased().hasSuffix(".hmod") {
++                    throw ModrinthError(message: "\(hit.title) is a Java mod. Horizon runs .hmod mods, so it wasn't installed.")
++                }
+                 for try await p in downloader.download(file, into: Self.folder(for: kind)) {
+                     progress[hit.id] = p
+                 }
+diff --git a/packaging/ios/Launcher/Model/ModStore.swift b/packaging/ios/Launcher/Model/ModStore.swift
+new file mode 100644
+index 0000000..610c7e3
+--- /dev/null
++++ b/packaging/ios/Launcher/Model/ModStore.swift
+@@ -0,0 +1,231 @@
++import Combine
++import Compression
++import Foundation
++
++/// A Horizon content mod in the game's `horizon-mods` folder: a `.hmod` file, or a folder holding `horizon-mod.toml`.
++struct InstalledMod: Identifiable, Hashable, Sendable {
++    /// The manifest's `id`: the key of the game's `mod.<id>:true` line. Nil when the manifest can't be read.
++    let modID: String?
++    let name: String
++    let version: String
++    /// The entry's name in `horizon-mods`, unique inside the folder.
++    let filename: String
++    var id: String { filename }
++}
++
++/// Which mods are installed and which are on.
++///
++/// The game reads `Documents/horizon-mods/` and `Documents/horizon-mods.txt` (`mod.<id>:true` lines, beside
++/// `options.txt`; `ModList` in horizon-mod-package) when it starts, and every mod is off until it is turned on.
++/// Mods are registered at start, so a change here applies the next time Horizon starts.
++@MainActor
++final class ModStore: ObservableObject {
++    @Published private(set) var mods: [InstalledMod] = []
++    @Published private(set) var enabled: Set<String> = []
++    @Published var message: String?
++
++    static var folder: URL { URL.documentsDirectory.appending(path: "horizon-mods") }
++    static var listURL: URL { URL.documentsDirectory.appending(path: "horizon-mods.txt") }
++
++    init() { reload() }
++
++    func isOn(_ mod: InstalledMod) -> Bool { mod.modID.map(enabled.contains) ?? false }
++
++    func reload() {
++        let fm = FileManager.default
++        let names = (try? fm.contentsOfDirectory(atPath: Self.folder.path)) ?? []
++        mods = names
++            .filter { !$0.hasPrefix(".") }
++            .compactMap { name -> InstalledMod? in
++                let url = Self.folder.appending(path: name)
++                var isDirectory: ObjCBool = false
++                guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
++                guard isDirectory.boolValue || url.pathExtension.lowercased() == "hmod" else { return nil }
++                let fields = HmodManifest.read(url)
++                return InstalledMod(modID: fields?.id, name: fields?.name ?? name,
++                                    version: fields?.version ?? "", filename: name)
++            }
++            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
++        enabled = ModListFile.enabledIDs(in: Self.readList())
++    }
++
++    func set(_ mod: InstalledMod, on: Bool) {
++        guard let id = mod.modID else { return }
++        do {
++            let text = ModListFile.setting(id, on: on, in: Self.readList())
++            try text.write(to: Self.listURL, atomically: true, encoding: .utf8)
++            message = nil
++        } catch {
++            message = "Couldn't save the mod list: \(error.localizedDescription)"
++        }
++        enabled = ModListFile.enabledIDs(in: Self.readList())
++    }
++
++    /// Copies a `.hmod` picked in the Files app into `horizon-mods`. The mod stays off until it is turned on.
++    func importMod(from source: URL) {
++        let scoped = source.startAccessingSecurityScopedResource()
++        defer { if scoped { source.stopAccessingSecurityScopedResource() } }
++        let name = source.lastPathComponent
++        let bad = name.isEmpty || name.hasPrefix(".") || name.contains("/") || name.contains("\\")
++            || name.contains("..") || name.contains(where: \.isNewline)
++        guard !bad, source.pathExtension.lowercased() == "hmod" else {
++            message = "Pick a .hmod file. Java mod jars don't run in Horizon."
++            return
++        }
++        do {
++            let fm = FileManager.default
++            try fm.createDirectory(at: Self.folder, withIntermediateDirectories: true)
++            let destination = Self.folder.appending(path: name)
++            let staged = Self.folder.appending(path: ".\(name).part")
++            try? fm.removeItem(at: staged)
++            try fm.copyItem(at: source, to: staged)
++            guard HmodManifest.read(staged) != nil else {
++                try? fm.removeItem(at: staged)
++                message = "\(name) has no readable horizon-mod.toml, so it wasn't imported."
++                return
++            }
++            try? fm.removeItem(at: destination)
++            try fm.moveItem(at: staged, to: destination)
++            message = nil
++        } catch {
++            message = "Couldn't import \(name): \(error.localizedDescription)"
++        }
++        reload()
++    }
++
++    func remove(_ mod: InstalledMod) {
++        if let id = mod.modID, enabled.contains(id) { set(mod, on: false) }
++        try? FileManager.default.removeItem(at: Self.folder.appending(path: mod.filename))
++        reload()
++    }
++
++    private static func readList() -> String {
++        (try? String(contentsOf: listURL, encoding: .utf8)) ?? ""
++    }
++}
++
++/// Edits `horizon-mods.txt` in the game's own format, leaving every other line as it is.
++enum ModListFile {
++    static func enabledIDs(in text: String) -> Set<String> {
++        var ids = Set<String>()
++        for line in text.split(whereSeparator: \.isNewline) {
++            let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
++            guard parts.count == 2, parts[0].hasPrefix("mod."), parts[1] == "true" else { continue }
++            ids.insert(String(parts[0].dropFirst(4)))
++        }
++        return ids
++    }
++
++    /// `mod.<id>:true` when on; no line at all when off (every mod is off by default).
++    static func setting(_ id: String, on: Bool, in text: String) -> String {
++        let key = "mod.\(id)"
++        var lines = text.split(omittingEmptySubsequences: true, whereSeparator: \.isNewline).map(String.init).filter {
++            $0.split(separator: ":", maxSplits: 1).first.map { $0.trimmingCharacters(in: .whitespaces) } != key
++        }
++        if on { lines.append("\(key):true") }
++        return lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
++    }
++}
++
++/// Reads `id`, `name` and `version` from a mod's `horizon-mod.toml`, inside the `.hmod` zip or in a folder.
++enum HmodManifest {
++    struct Fields: Sendable { let id: String; let name: String; let version: String }
++
++    static let file = "horizon-mod.toml"
++
++    static func read(_ url: URL) -> Fields? {
++        var isDirectory: ObjCBool = false
++        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
++        let text: String?
++        if isDirectory.boolValue {
++            text = try? String(contentsOf: url.appending(path: file), encoding: .utf8)
++        } else if let data = try? Data(contentsOf: url, options: .mappedIfSafe) {
++            text = manifestText(in: data)
++        } else {
++            text = nil
++        }
++        return text.flatMap(fields)
++    }
++
++    /// The top-level keys, before the first `[table]`. `id` is `[a-z0-9_]{1,64}`: anything else is refused, so
++    /// it can never carry a newline or a colon into `horizon-mods.txt`.
++    static func fields(from toml: String) -> Fields? {
++        var found: [String: String] = [:]
++        for raw in toml.split(whereSeparator: \.isNewline) {
++            let line = raw.trimmingCharacters(in: .whitespaces)
++            if line.hasPrefix("[") { break }
++            guard let equals = line.firstIndex(of: "=") else { continue }
++            let key = line[..<equals].trimmingCharacters(in: .whitespaces)
++            let value = line[line.index(after: equals)...].trimmingCharacters(in: .whitespaces)
++            guard value.hasPrefix("\""), let close = value.dropFirst().firstIndex(of: "\"") else { continue }
++            found[key] = String(value[value.index(after: value.startIndex)..<close])
++        }
++        guard let id = found["id"], (1...64).contains(id.count),
++              id.allSatisfy({ $0.isASCII && ($0.isLowercase || $0.isNumber || $0 == "_") }) else { return nil }
++        return Fields(id: id, name: found["name"] ?? id, version: found["version"] ?? "")
++    }
++
++    // MARK: ZIP
++
++    private static func le16(_ d: Data, _ o: Int) -> Int {
++        Int(d[d.startIndex + o]) | Int(d[d.startIndex + o + 1]) << 8
++    }
++
++    private static func le32(_ d: Data, _ o: Int) -> Int { le16(d, o) | le16(d, o + 2) << 16 }
++
++    /// The manifest's text from a ZIP's central directory (stored or deflated), without unpacking anything else.
++    static func manifestText(in data: Data) -> String? {
++        let n = data.count
++        guard n >= 22 else { return nil }
++        var eocd = -1
++        var i = n - 22
++        let stop = max(0, n - 22 - 65_535)
++        while i >= stop {
++            if le32(data, i) == 0x0605_4b50 { eocd = i; break }
++            i -= 1
++        }
++        guard eocd >= 0 else { return nil }
++        let count = le16(data, eocd + 10)
++        var pos = le32(data, eocd + 16)
++        for _ in 0..<count {
++            guard pos + 46 <= n, le32(data, pos) == 0x0201_4b50 else { return nil }
++            let method = le16(data, pos + 10)
++            let compressed = le32(data, pos + 20)
++            let size = le32(data, pos + 24)
++            let nameLength = le16(data, pos + 28)
++            let extraLength = le16(data, pos + 30)
++            let commentLength = le16(data, pos + 32)
++            let local = le32(data, pos + 42)
++            guard pos + 46 + nameLength <= n else { return nil }
++            let nameStart = data.startIndex + pos + 46
++            let name = String(decoding: data[nameStart..<nameStart + nameLength], as: UTF8.self)
++            pos += 46 + nameLength + extraLength + commentLength
++            guard name == file else { continue }
++            guard size <= 1 << 20, local + 30 <= n, le32(data, local) == 0x0403_4b50 else { return nil }
++            let start = local + 30 + le16(data, local + 26) + le16(data, local + 28)
++            guard start + compressed <= n else { return nil }
++            let bodyStart = data.startIndex + start
++            let body = Data(data[bodyStart..<bodyStart + compressed])
++            switch method {
++            case 0: return String(data: body, encoding: .utf8)
++            case 8: return inflate(body, size: size)
++            default: return nil
++            }
++        }
++        return nil
++    }
++
++    /// ZIP stores raw deflate, which is what Compression's `COMPRESSION_ZLIB` decodes.
++    private static func inflate(_ body: Data, size: Int) -> String? {
++        guard size > 0 else { return nil }
++        var output = [UInt8](repeating: 0, count: size)
++        let written = body.withUnsafeBytes { source -> Int in
++            guard let base = source.bindMemory(to: UInt8.self).baseAddress else { return 0 }
++            return output.withUnsafeMutableBufferPointer { destination in
++                compression_decode_buffer(destination.baseAddress!, size, base, body.count, nil, COMPRESSION_ZLIB)
++            }
++        }
++        guard written == size else { return nil }
++        return String(bytes: output, encoding: .utf8)
++    }
++}
+diff --git a/packaging/ios/Launcher/Model/Modrinth.swift b/packaging/ios/Launcher/Model/Modrinth.swift
+index d190eda..add7e3e 100644
+--- a/packaging/ios/Launcher/Model/Modrinth.swift
++++ b/packaging/ios/Launcher/Model/Modrinth.swift
+@@ -31,7 +31,8 @@ enum AddonKind: String, CaseIterable, Identifiable, Codable, Sendable {
+         case .resourcepack: "resourcepacks"
+         case .shader: "shaderpacks"
+         case .datapack: "datapacks"
+-        case .mod: "mods"
++        // The game reads `.hmod` files from horizon-mods, beside options.txt.
++        case .mod: "horizon-mods"
+         }
+     }
+ 
+diff --git a/packaging/ios/Launcher/Root.swift b/packaging/ios/Launcher/Root.swift
+index 3da47b6..01a5d41 100644
+--- a/packaging/ios/Launcher/Root.swift
++++ b/packaging/ios/Launcher/Root.swift
+@@ -6,6 +6,7 @@ import SwiftUI
+ struct LauncherRoot: View {
+     @StateObject private var store = LauncherStore()
+     @StateObject private var addons = AddonStore()
++    @StateObject private var mods = ModStore()
+     @StateObject private var updates = UpdateChecker()
+     @StateObject private var accounts = AccountStore()
+     @Environment(\.scenePhase) private var scenePhase
+@@ -14,6 +15,7 @@ struct LauncherRoot: View {
+         RootView()
+             .environmentObject(store)
+             .environmentObject(addons)
++            .environmentObject(mods)
+             .environmentObject(updates)
+             .environmentObject(accounts)
+             .tint(.ember)
+diff --git a/packaging/ios/Launcher/Screens/AddonsView.swift b/packaging/ios/Launcher/Screens/AddonsView.swift
+index 4fe16d5..1a612b5 100644
+--- a/packaging/ios/Launcher/Screens/AddonsView.swift
++++ b/packaging/ios/Launcher/Screens/AddonsView.swift
+@@ -14,27 +14,16 @@ struct AddonsView: View {
+                 .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+ 
+                 if store.kind == .mod {
+-                    Label("Horizon carries over a mod's blocks, items, recipes and textures. Java code doesn't run, so mods like Sodium won't do anything.",
++                    Label("Horizon runs .hmod mods. Java mods (Fabric, NeoForge) don't run, so mods like Sodium won't do anything.",
+                           systemImage: "info.circle")
+                         .font(.footnote)
+                         .foregroundStyle(.secondary)
+-                }
+-
+-                Section {
+-                    ForEach(store.results) { hit in
+-                        NavigationLink(value: hit) { AddonRow(hit: hit) }
+-                            .task { if hit.id == store.results.last?.id { await store.loadMore() } }
+-                    }
+-                    if store.loadingMore {
+-                        ProgressView().frame(maxWidth: .infinity)
+-                    }
+-                } header: {
+-                    if store.phase == .loaded && !store.results.isEmpty {
+-                        Text("\(store.total.formatted()) for Minecraft \(ModrinthClient.gameVersion)")
+-                    }
++                    ModsSection()
++                } else {
++                    resultsSection
+                 }
+             }
+-            .overlay { overlay }
++            .overlay { if store.kind != .mod { overlay } }
+             .navigationTitle("Add-ons")
+             .navigationDestination(for: ModrinthHit.self) { AddonDetailView(hit: $0, kind: store.kind) }
+             .searchable(text: $store.query, prompt: "Search Modrinth")
+@@ -46,14 +35,31 @@ struct AddonsView: View {
+                 }
+             }
+             .task(id: "\(store.kind.rawValue)|\(store.query)") {
++                guard store.kind != .mod else { return }
+                 if !store.query.isEmpty { try? await Task.sleep(nanoseconds: 350_000_000) }
+                 guard !Task.isCancelled else { return }
+                 await store.search()
+             }
+-            .refreshable { await store.search() }
++            .refreshable { if store.kind != .mod { await store.search() } }
+         }
+     }
+ 
++    private var resultsSection: some View {
++                Section {
++                    ForEach(store.results) { hit in
++                        NavigationLink(value: hit) { AddonRow(hit: hit) }
++                            .task { if hit.id == store.results.last?.id { await store.loadMore() } }
++                    }
++                    if store.loadingMore {
++                        ProgressView().frame(maxWidth: .infinity)
++                    }
++                } header: {
++                    if store.phase == .loaded && !store.results.isEmpty {
++                        Text("\(store.total.formatted()) for Minecraft \(ModrinthClient.gameVersion)")
++                    }
++                }
++    }
++
+     @ViewBuilder
+     private var overlay: some View {
+         switch store.phase {
+diff --git a/packaging/ios/Launcher/Screens/ModsView.swift b/packaging/ios/Launcher/Screens/ModsView.swift
+new file mode 100644
+index 0000000..ee23f14
+--- /dev/null
++++ b/packaging/ios/Launcher/Screens/ModsView.swift
+@@ -0,0 +1,64 @@
++import SwiftUI
++import UniformTypeIdentifiers
++
++/// The Add-ons "Mods" tab: the `.hmod` mods in the game's `horizon-mods` folder, each with its switch, and
++/// Import for one picked in the Files app. Every mod is off until it is turned on here.
++struct ModsSection: View {
++    @EnvironmentObject private var mods: ModStore
++    @State private var importing = false
++
++    private static let hmod = UTType(filenameExtension: "hmod") ?? .data
++
++    var body: some View {
++        Group {
++            Section {
++                ForEach(mods.mods) { mod in
++                    ModRow(mod: mod)
++                        .swipeActions {
++                            Button(role: .destructive) { mods.remove(mod) } label: {
++                                Label("Remove", systemImage: "trash")
++                            }
++                        }
++                }
++                Button { importing = true } label: {
++                    Label("Import a .hmod", systemImage: "square.and.arrow.down")
++                }
++            } header: {
++                Text("On this device")
++            } footer: {
++                VStack(alignment: .leading, spacing: 6) {
++                    if let message = mods.message {
++                        Text(message).foregroundStyle(.red)
++                    }
++                    if mods.mods.isEmpty {
++                        Text("No mods yet. Import a .hmod, or copy one into Horizon > horizon-mods in the Files app.")
++                    }
++                    Text("Changes apply the next time Horizon starts: close the app and open it again. Options > Mods > Browse Mods in the game lists mods from the registry.")
++                }
++            }
++        }
++        .onAppear { mods.reload() }
++        .fileImporter(isPresented: $importing, allowedContentTypes: [Self.hmod, .data]) { result in
++            if case let .success(url) = result { mods.importMod(from: url) }
++        }
++    }
++}
++
++private struct ModRow: View {
++    @EnvironmentObject private var mods: ModStore
++    let mod: InstalledMod
++
++    var body: some View {
++        Toggle(isOn: Binding(get: { mods.isOn(mod) }, set: { mods.set(mod, on: $0) })) {
++            VStack(alignment: .leading, spacing: 2) {
++                Text(mod.name).font(.headline)
++                if mod.modID == nil {
++                    Text("No readable horizon-mod.toml").font(.caption).foregroundStyle(.red)
++                } else if !mod.version.isEmpty {
++                    Text(mod.version).font(.caption).foregroundStyle(.secondary).monospacedDigit()
++                }
++            }
++        }
++        .disabled(mod.modID == nil)
++    }
++}
