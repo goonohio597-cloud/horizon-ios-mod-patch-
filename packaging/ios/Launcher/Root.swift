@@ -6,6 +6,7 @@ import SwiftUI
 struct LauncherRoot: View {
     @StateObject private var store = LauncherStore()
     @StateObject private var addons = AddonStore()
+    @StateObject private var contentMods = HorizonContentModStore()
     @StateObject private var updates = UpdateChecker()
     @StateObject private var accounts = AccountStore()
     @Environment(\.scenePhase) private var scenePhase
@@ -14,6 +15,7 @@ struct LauncherRoot: View {
         RootView()
             .environmentObject(store)
             .environmentObject(addons)
+            .environmentObject(contentMods)
             .environmentObject(updates)
             .environmentObject(accounts)
             .tint(.ember)
@@ -27,6 +29,7 @@ struct LauncherRoot: View {
     /// Every Play waits for an account, and the game takes the choice from here (GameLink's
     /// `prepareSession`): a signed-in account, or explicitly offline.
     private func handOverAccounts() {
+        RealLauncherService.shared.syncContentMods = { try contentMods.sync() }
         RealLauncherService.shared.prepareSession = {
             guard let account = accounts.selected else {
                 let answer = await Bridge.send("launcher-session off")
