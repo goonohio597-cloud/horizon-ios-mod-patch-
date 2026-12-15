@@ -26,6 +26,12 @@ final class RealLauncherService: LauncherService {
         set { game.prepareSession = newValue }
     }
 
+    /// Installed by the launcher root; kept separate from account preparation.
+    var syncContentMods: () throws -> Void {
+        get { game.syncContentMods }
+        set { game.syncContentMods = newValue }
+    }
+
     /// The game's own view of its startup, for a launcher view that wants to show it.
     var phase: GameLink.Phase { game.phase }
     var problem: String? {
